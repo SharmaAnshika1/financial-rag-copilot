@@ -1,13 +1,15 @@
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
+from app.services.rag import answer_question
 
 app = FastAPI(
     title="Financial RAG Copilot API",
-    version="0.1.0",
+    version="0.2.0",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -16,7 +18,36 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+class ChatRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=1000)
+    ticker: str | None = Field(default=None, description="Optional ticker filter, e.g. NVDA or APPL")
+    top_k: int = Field(default=3, ge=1, le=10)
+
+class Citations(BaseModel):
+    source_number: int
+    chunk_id: str
+    ticker: str
+    company_name: str
+    filing_type: str
+    fiscal_year: int
+    section: str | None
+    snippet: str
+    rrf_score: float
+    vector_rank: int | None
+    fts_rank: int | None
+class ChatResponse(BaseModel):
+    answer: str
+    citations: list[Citations]
 @app.get("/health")
 def health_check(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
     return{"status": "ok", "service": "financial-rag-copilot", "database": "connected",}
+@app.post("/chat", response_model=ChatResponse)
+def chat(request: ChatRequest, db: Session = Depends(get_db)):
+    answer, citations = answer_question(
+        db,
+        request.question,
+        ticker=request.ticker,
+        top_k=request.top_k,
+    )
+    return ChatResponse(answer=answer, citations=citations) 
