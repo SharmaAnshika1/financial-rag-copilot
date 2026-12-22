@@ -42,7 +42,7 @@ def answer_question(
             {"role": "system", "content": SYSTEM_PROMT},
             {
                 "role": "user",
-                "content": f"SEC Filing Sources:\n\n{content_str}\n\nQuestion: {question}",
+                "content": f"SEC Filing Sources:\n\n{context_str}\n\nQuestion: {question}",
 
             },
         ]
@@ -50,7 +50,7 @@ def answer_question(
     answer = completion.choices[0].message.content or ""
     citations = [
         {
-            "sorce_number": idx,
+            "source_number": idx,
             "chunk_id": c.chunk_id,
             "ticker": c.ticker,
             "company_name": c.company_name,

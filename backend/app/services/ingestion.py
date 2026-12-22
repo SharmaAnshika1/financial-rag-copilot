@@ -78,6 +78,8 @@ def ingest_document(
     )
     db.add(doc)
     db.flush()
+    total = len(chunk_records)
+    print(f"Embeddings ready ({total} chunks). Saving to Supabase in batches...", flush=True)
     for idx, ((section_name, content, tok_count), vector) in enumerate(
         zip(chunk_records, embeddings)
     ):
@@ -91,6 +93,9 @@ def ingest_document(
             embedding=vector
             )
         )
+        if (idx + 1) % 10 == 0 or (idx + 1) == total:
+            db.flush()
+            print(f"  saved {idx + 1}/{total} chunks...", flush=True)
     db.commit()
     db.refresh(doc)
     print(f"Ingested {source_filename}: {len(chunk_records)} chunks saved.")

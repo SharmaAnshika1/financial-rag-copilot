@@ -1,8 +1,9 @@
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
+from app.models import Document
 from app.config import settings
 from app.database import get_db
 from app.services.rag import answer_question
@@ -38,10 +39,21 @@ class Citations(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     citations: list[Citations]
-@app.get("/health")
-def health_check(db: Session = Depends(get_db)):
-    db.execute(text("SELECT 1"))
-    return{"status": "ok", "service": "financial-rag-copilot", "database": "connected",}
+@app.get("/documents")
+def list_documents(db: Session = Depends(get_db)):
+    docs = db.scalars(select(Document).order_by(Document.ticker,
+Document.fiscal_year.desc())).all()
+    return [
+        {
+            "id": str(d.id),
+            "ticker": d.ticker,
+            "company_name": d.company_name,
+            "filing_type": d.filing_type,
+            "fiscal_year": d.fiscal_year,
+            "source_filename": d.source_filename,
+        }
+        for d in docs
+    ]
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, db: Session = Depends(get_db)):
     answer, citations = answer_question(

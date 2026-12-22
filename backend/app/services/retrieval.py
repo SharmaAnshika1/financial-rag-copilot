@@ -29,30 +29,27 @@ def hybrid_search(
     Fused with Reciprocal Rank Fusion (RRF).
     """
     query_vec = embed_texts([query])[0]
-    query_vec_sec = "[" + ",".join(f"{x:.8f}" for x in query_vec) + "]"
+    query_vec_str = "[" + ",".join(f"{x:.8f}" for x in query_vec) + "]"
     ticker_filter = ticker.upper() if ticker else None
-    condidate_limit = top_k * 3
+    candidate_limit = top_k * 3
     vector_sql = text("""
-        SELECT
-            c.id::text AS chunk_id,
-            d.ticker,
-            d.company_name,
-            d.filing_type,
-            d.fiscal_year,
-            c.section,
-            c.content,
-        FROM document_chunks c
-        JOIN documents d ON d.id = c.document_id
-        WHERE document_chunks c
-        JOIN documents d ON d.id = c.document_id
-        WHERE (CAST(:ticker AS TEXT) IS NULL OR d.ticker = CAST(:ticker AS TEXT))
-           AND c.content_tsv @@ websearch_to_tsquery('english', :query)
-        ORDER BY rank_score DESC
-        LIMIT :limit
-    """)
+      SELECT
+          c.id::text AS chunk_id,
+          d.ticker,
+          d.company_name,
+          d.filing_type,
+          d.fiscal_year,
+          c.section,
+          c.content
+      FROM document_chunks c
+      JOIN documents d ON d.id = c.document_id
+      WHERE CAST(:ticker AS TEXT) IS NULL OR d.ticker = CAST(:ticker AS TEXT)
+      ORDER BY c.embedding <=> CAST(:query_vec AS vector)
+      LIMIT :limit
+  """)
     vector_rows = db.execute(
         vector_sql,
-        {"query_vec": query_vec_str, "ticker": ticker_filter, "limit": condidate_limit},
+        {"query_vec": query_vec_str, "ticker": ticker_filter, "limit": candidate_limit},
     ).mappings().all()
     fts_sql = text("""
       SELECT
@@ -63,7 +60,7 @@ def hybrid_search(
         d.fiscal_year,
         c.section,
         c.content,
-        ts_rank_cd(c.content_tsv, websearch_to_tsquery('english',: query)) AS rank_score
+        ts_rank_cd(c.content_tsv, websearch_to_tsquery('english', :query)) AS rank_score
       FROM document_chunks c
       JOIN documents d ON d.id = c.document_id
       WHERE (CAST(:ticker AS TEXT) IS NULL OR d.ticker = CAST(:ticker AS TEXT))
@@ -97,12 +94,12 @@ def hybrid_search(
             fused[cid].rrf_score += score
             fused[cid].fts_rank = rank
         else:
-            Fused[cid] = RetrievedChunk(
+            fused[cid] = RetrievedChunk(
                 chunk_id=cid,
                 ticker=row["ticker"],
                 company_name=row["company_name"],
                 filing_type=row["filing_type"],
-                fiscal_year=row[fiscal_year],
+                fiscal_year=row["fiscal_year"],
                 section=row["section"],
                 content=row["content"],
                 rrf_score=score,
