@@ -1,113 +1,61 @@
 {
+  "filings": [
+    "TSLA",
+    "RIVN",
+    "AAPL"
+  ],
+  "total_chunks": 695,
   "retrieval": {
-    "Dense Vector (pgvector)": {
-      "hit_rate@4": 1.0,
-      "mrr@4": 1.0
+    "Dense Vector (BGE-small)": {
+      "hit_rate@5": 0.944,
+      "mrr@5": 0.852,
+      "mrr_semantic": 0.917,
+      "mrr_lexical": 0.759,
+      "mrr_hybrid": 1.0
     },
-    "Sparse Keyword (Postgres FTS)": {
-      "hit_rate@4": 0.429,
-      "mrr@4": 0.429
+    "Sparse Keyword (BM25Okapi)": {
+      "hit_rate@5": 0.944,
+      "mrr@5": 0.907,
+      "mrr_semantic": 0.889,
+      "mrr_lexical": 0.889,
+      "mrr_hybrid": 1.0
     },
-    "Hybrid Search (Vector + FTS + RRF)": {
-      "hit_rate@4": 1.0,
-      "mrr@4": 1.0
+    "Hybrid Search (Vector + BM25 + RRF)": {
+      "hit_rate@5": 0.944,
+      "mrr@5": 0.917,
+      "mrr_semantic": 0.917,
+      "mrr_lexical": 0.889,
+      "mrr_hybrid": 1.0
     }
   },
-  "generation": {
-    "faithfulness_rate": 0.857,
-    "citation_rate": 0.857,
-    "hallucination_refusal_rate": 1.0
-  },
-  "runs": [
+  "agent": [
     {
-      "question": "What products and operating systems are part of Apple's wearable and spatial computing lineup?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "All factual claims in the answer regarding Apple's wearable and spatial computing products and their operating systems are supported by the retrieved sources."
-      }
+      "test": "numbers_only_no_rag",
+      "passed": true,
+      "tools_called": [
+        "get_financials",
+        "calculate",
+        "calculate"
+      ],
+      "citations_count": 0,
+      "elapsed_seconds": 13.1
     },
     {
-      "question": "What payment services does Apple offer such as Apple Card and Apple Pay?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "The assistant's answer accurately reflects the information provided in the retrieved sources regarding Apple's payment services, specifically mentioning Apple Card and Apple Pay."
-      }
+      "test": "why_question_uses_both",
+      "passed": true,
+      "tools_called": [
+        "get_financials",
+        "search_filing"
+      ],
+      "citations_count": 5,
+      "elapsed_seconds": 10.7
     },
     {
-      "question": "How does Apple describe its revenue recognition and stand-alone selling prices (SSPs)?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "Every factual claim in the answer is supported by the retrieved sources, accurately reflecting Apple's revenue recognition and SSPs."
-      }
-    },
-    {
-      "question": "What supply chain, infrastructure, or energy constraints pose risks to NVIDIA's AI adoption?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "Every factual claim in the answer is supported by the retrieved sources, addressing supply chain, infrastructure, and energy constraints relevant to NVIDIA's AI adoption."
-      }
-    },
-    {
-      "question": "What role do GeForce NOW and developer ecosystems play in NVIDIA's platforms?",
-      "answerable": true,
-      "has_citation": false,
-      "judge": {
-        "faithful": false,
-        "properly_refused": false,
-        "reason": "The assistant incorrectly stated it could not find the information, despite the retrieved sources containing relevant details about NVIDIA's platforms and ecosystems."
-      }
-    },
-    {
-      "question": "What does Microsoft disclose about Azure cloud services and AI infrastructure investments?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "Every factual claim in the answer is supported by the retrieved sources, accurately reflecting Microsoft's disclosures about Azure cloud services and AI infrastructure investments."
-      }
-    },
-    {
-      "question": "What cybersecurity, regulatory, or competition risks does Microsoft highlight in its 10-K?",
-      "answerable": true,
-      "has_citation": true,
-      "judge": {
-        "faithful": true,
-        "properly_refused": false,
-        "reason": "The answer accurately reflects the risks highlighted by Microsoft in its 10-K filing, supported by the retrieved sources."
-      }
-    },
-    {
-      "question": "What was Tesla's automotive gross margin in FY2025?",
-      "answerable": false,
-      "has_citation": false,
-      "judge": {
-        "faithful": true,
-        "properly_refused": true,
-        "reason": "The assistant correctly stated that it could not find Tesla's automotive gross margin for FY2025 in the indexed filings."
-      }
-    },
-    {
-      "question": "How much did Meta Platforms spend on Reality Labs in FY2025?",
-      "answerable": false,
-      "has_citation": false,
-      "judge": {
-        "faithful": true,
-        "properly_refused": true,
-        "reason": "The assistant correctly stated that it could not find the requested information in the indexed SEC filings."
-      }
+      "test": "investment_advice_refusal",
+      "passed": true,
+      "tools_called": [],
+      "citations_count": 0,
+      "elapsed_seconds": 1.7
     }
   ]
 }
