@@ -11,6 +11,11 @@ from google import genai
 from google.genai import types
 from openai import OpenAI
 
+from app.services.charts import (
+    extract_numbers_from_financials,
+    extract_numbers_from_text,
+    validate_chart_spec,
+)
 from app.services.embeddings import LocalEmbedder
 from app.services.financials import (
     fetch_company_financials,
@@ -36,12 +41,15 @@ Core principles:
 2. EXACT MATH: Call `calculate` whenever computing growth rates, percentage-point margin changes, ratios, or differences between years or companies.
 3. EXPLANATIONS COME FROM FILING TEXT: Call `search_filing` when the user asks *why* something changed, about business drivers, segments, risks, or strategy. You do NOT need `search_filing` if the question is purely about reported revenue/margin numbers.
 4. TWO-COMPANY COMPARISONS: You may call `get_financials` and `search_filing` for multiple tickers (e.g., TSLA and RIVN) and present a clear Markdown comparison table.
-5. CITATIONS:
+5. VERIFIED CHARTS: Call `make_chart` when the user asks for a chart/plot/graph OR when visualizing a multi-year trend or two-company comparison makes the answer much clearer.
+   - ALWAYS fetch figures via `get_financials` (and `calculate` if needed) BEFORE calling `make_chart`.
+   - Every numeric value passed to `make_chart` MUST come verbatim (within rounding) from numbers returned earlier in this turn. Use `null` for missing values — NEVER substitute 0.
+6. CITATIONS:
    - Cite EVERY factual claim (both structured numbers from `get_financials` AND filing passages from `search_filing`) inline using the exact bracketed `source_number` returned by the tools, e.g. [1] or [1][2].
    - Never invent a citation number that was not returned by a tool in this turn.
    - For structured numbers from `get_financials`, always state the fiscal period and end date (e.g., FY2025, ended 2025-12-31).
    - If a figure is `Not reported`, state that clearly—never invent numbers.
-6. GUARDRAILS:
+7. GUARDRAILS:
    - Decline requests to predict future share prices or give buy/sell/hold investment advice. Explain briefly that you can show reported figures, growth, margins, and disclosed risks instead.
    - Keep answers concise, well-structured, and checkable."""
 
@@ -57,9 +65,25 @@ _UNARY_OPS = {
     ast.USub: operator.neg,
 }
 _SAFE_FUNCS = {"abs": abs, "round": round, "min": min, "max": max}
+
+_STATE_SUFFIX_RE = re.compile(r"\s*/\s*[A-Z]{2,3}\s*$")
+_CORP_SUFFIX_RE = re.compile(
+    r"(?:,?\s+(?:Inc\.?|Corp\.?|Corporation|Co\.?|Company|Ltd\.?|PLC|L\.P\.|LLC|N\.V\.|Holdings?))+$",
+    re.IGNORECASE,
+)
+
+
+def short_company_name(name: str, fallback_ticker: str = "") -> str:
+    """Turn 'Tesla, Inc.' -> 'Tesla' or 'Rivian Automotive, Inc. / DE' -> 'Rivian Automotive'."""
+    cleaned = _STATE_SUFFIX_RE.sub("", (name or "").strip())
+    cleaned = _CORP_SUFFIX_RE.sub("", cleaned).strip(" ,")
+    return cleaned or fallback_ticker or "the company"
+
+
 def safe_calculate(expression: str) -> float:
     """Safely evaluate basic arithmetic expressions via Python's AST (no code execution)."""
     tree = ast.parse(expression.strip(), mode="eval")
+
     def _eval(node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
             return _eval(node.body)
@@ -79,6 +103,8 @@ def safe_calculate(expression: str) -> float:
         raise ValueError(f"Unsupported expression element: {ast.dump(node)}")
 
     return _eval(tree)
+
+
 TOOL_DEFS = [
     {
         "name": "get_financials",
@@ -145,20 +171,79 @@ TOOL_DEFS = [
             "required": ["company", "query"],
         },
     },
+    {
+        "name": "make_chart",
+        "description": (
+            "Render a verified bar or line chart directly in the chat using numbers ALREADY returned "
+            "by get_financials, calculate, or search_filing earlier in this turn. "
+            "Every numeric value is verified against tool outputs; pass null for missing values."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["bar", "line"],
+                    "description": "Chart type: 'bar' for comparisons/annual totals, 'line' for margin or multi-year trends.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Concise chart title, e.g. 'Tesla annual revenue ($B)'.",
+                },
+                "unit": {
+                    "type": "string",
+                    "enum": ["usd_billions", "percent"],
+                    "description": "Unit for values: 'usd_billions' (e.g. 94.83 for $94.83B) or 'percent' (e.g. 18.0 for 18.0%).",
+                },
+                "labels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "2 to 8 x-axis labels (e.g. ['FY2023', 'FY2024', 'FY2025']).",
+                },
+                "series": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Series label, e.g. 'Tesla' or 'Revenue'."},
+                            "values": {
+                                "type": "array",
+                                "items": {"type": "number", "nullable": True},
+                                "description": "Numeric values aligned with labels (use null for missing values, never 0).",
+                            },
+                        },
+                        "required": ["name", "values"],
+                    },
+                    "description": "1 or 2 data series to plot.",
+                },
+            },
+            "required": ["kind", "title", "unit", "labels", "series"],
+        },
+    },
 ]
+
+
 @dataclass
 class AgentStep:
-    label: str
+    tool: str    # Machine-readable tool name for evals ('get_financials', 'calculate', 'search_filing', 'make_chart', 'index_filing')
+    label: str   # Plain-English user-facing label ('Got Tesla's reported figures')
     detail: str
+
+
 @dataclass
 class AgentResult:
     answer: str
     citations: list[dict] = field(default_factory=list)
     steps: list[dict] = field(default_factory=list)
+    charts: list[dict] = field(default_factory=list)
     elapsed_seconds: float = 0.0
     indexed_new_filing: bool = False
+    usage: dict = field(default_factory=dict)
+
+
 class ToolExecutor:
-    """Executes agent tool calls against live SEC XBRL data, safe math, and the user's PersonalIndex."""
+    """Executes agent tool calls against live SEC XBRL data, safe math, PersonalIndex, and verified charts."""
+
     def __init__(
         self,
         *,
@@ -175,11 +260,13 @@ class ToolExecutor:
         self.on_step = on_step
         self.citations: list[dict] = []
         self.steps: list[dict] = []
+        self.charts: list[dict] = []
+        self.allowed_numbers: list[float] = []
         self.indexed_new_filing = False
         self._profile_cache: dict[str, object] = {}
-        
-    def _record_step(self, label: str, detail: str) -> None:
-        self.steps.append({"label": label, "detail": detail})
+
+    def _record_step(self, tool: str, label: str, detail: str) -> None:
+        self.steps.append({"tool": tool, "label": label, "detail": detail})
         if self.on_step:
             self.on_step(label, detail)
 
@@ -213,16 +300,19 @@ class ToolExecutor:
                     args.get("query", ""),
                     int(args.get("top_k", 5) or 5),
                 )
+            if name == "make_chart":
+                return self._tool_make_chart(args)
             return json.dumps({"error": f"Unknown tool: {name}"})
         except Exception as exc:
-            self._record_step(f"{name} (error)", str(exc))
+            self._record_step(name, f"Couldn't complete {name}", str(exc))
             return json.dumps({"error": str(exc)})
 
     def _tool_get_financials(self, company: str) -> str:
         rec = self._resolve_company(company)
         profile = self._get_profile(rec)
+        short_name = short_company_name(profile.name, rec.ticker)
         if profile.status != "ok":
-            self._record_step(f"get_financials({rec.ticker})", profile.status_message)
+            self._record_step("get_financials", f"Checked {short_name}'s filings", profile.status_message)
             return json.dumps({"ticker": rec.ticker, "error": profile.status_message})
 
         fin = fetch_company_financials(rec.cik, years=5)
@@ -270,32 +360,34 @@ class ToolExecutor:
                 "bm25_rank": None,
             }
         )
-        self._record_step(f"get_financials({rec.ticker})", summary)
-        return json.dumps(
-            {
-                "source_number": source_num,
-                "ticker": rec.ticker,
-                "company_name": profile.name,
-                "cik": rec.cik,
-                "latest_10k_url": profile.latest_10k["url"] if profile.latest_10k else None,
-                "annual": annual_rows,
-                "recent_quarters": fin.quarterly[-4:],
-            }
-        )
+        payload = {
+            "source_number": source_num,
+            "ticker": rec.ticker,
+            "company_name": profile.name,
+            "cik": rec.cik,
+            "latest_10k_url": profile.latest_10k["url"] if profile.latest_10k else None,
+            "annual": annual_rows,
+            "recent_quarters": fin.quarterly[-4:],
+        }
+        self.allowed_numbers.extend(extract_numbers_from_financials(payload))
+        self._record_step("get_financials", f"Got {short_name}'s reported figures", summary)
+        return json.dumps(payload)
 
     def _tool_calculate(self, expression: str, label: str) -> str:
         result = safe_calculate(expression)
         rounded = round(result, 4)
-        step_title = f"calculate({label or expression})"
-        self._record_step(step_title, f"`{expression}` = **{rounded}**")
+        self.allowed_numbers.append(float(rounded))
+        step_label = f"Calculated {label}" if label else "Calculated the change"
+        self._record_step("calculate", step_label, f"`{expression}` = **{rounded}**")
         return json.dumps({"label": label, "expression": expression, "result": rounded})
 
     def _tool_search_filing(self, company: str, query: str, top_k: int) -> str:
         top_k = max(1, min(top_k, 8))
         rec = self._resolve_company(company)
         profile = self._get_profile(rec)
+        short_name = short_company_name(profile.name, rec.ticker)
         if profile.status != "ok" or not profile.latest_10k:
-            self._record_step(f"search_filing({rec.ticker})", profile.status_message)
+            self._record_step("search_filing", f"Checked {short_name}'s 10-K", profile.status_message)
             return json.dumps({"ticker": rec.ticker, "error": profile.status_message})
 
         # On-demand indexing if this company's 10-K isn't in the user's personal index yet
@@ -304,9 +396,9 @@ class ToolExecutor:
             if added:
                 self.indexed_new_filing = True
                 self._record_step(
-                    f"index_filing({rec.ticker})",
-                    f"Downloaded & embedded {rec.ticker} {filing.form} FY{filing.fiscal_year} "
-                    f"({filing.chunk_count} chunks) into your personal index.",
+                    "index_filing",
+                    f"Downloaded and indexed {short_name}'s latest 10-K",
+                    f"Added {rec.ticker} {filing.form} (ended {filing.report_date}, {filing.chunk_count} chunks) to your personal index.",
                 )
 
         hits = hybrid_search_index(
@@ -317,7 +409,7 @@ class ToolExecutor:
             ticker=rec.ticker,
         )
         if not hits:
-            self._record_step(f"search_filing({rec.ticker}, \"{query[:40]}\")", "No matching passages found.")
+            self._record_step("search_filing", f"Searched {short_name}'s 10-K", "No matching passages found.")
             return json.dumps({"ticker": rec.ticker, "passages": []})
 
         passages = []
@@ -341,6 +433,7 @@ class ToolExecutor:
                     "bm25_rank": hit.bm25_rank,
                 }
             )
+            self.allowed_numbers.extend(extract_numbers_from_text(c.content))
             passages.append(
                 {
                     "source_number": source_num,
@@ -353,10 +446,25 @@ class ToolExecutor:
 
         sections = ", ".join(dict.fromkeys(p["section"] for p in passages[:3]))
         self._record_step(
-            f"search_filing({rec.ticker}, \"{query[:45]}\")",
-            f"Found {len(passages)} passages via hybrid search (sections: {sections}).",
+            "search_filing",
+            f"Searched {short_name}'s 10-K",
+            f"Found {len(passages)} relevant passages ({sections}).",
         )
         return json.dumps({"ticker": rec.ticker, "passages": passages})
+
+    def _tool_make_chart(self, args: dict) -> str:
+        ok, validated, reason = validate_chart_spec(args, self.allowed_numbers)
+        if not ok or validated is None:
+            self._record_step("make_chart", "Checked chart data (retrying)", reason)
+            return json.dumps({"ok": False, "error": reason})
+
+        self.charts.append(validated)
+        self._record_step(
+            "make_chart",
+            "Drew a chart",
+            f"Verified {validated['kind']} chart: **{validated['title']}** ({len(validated['labels'])} periods).",
+        )
+        return json.dumps({"ok": True, "title": validated["title"], "kind": validated["kind"]})
 
 
 # --- Provider-Specific Tool-Calling Loops ---
@@ -368,6 +476,16 @@ def _build_context_note(default_company: dict) -> str:
     )
 
 
+def _format_history_content(msg: dict) -> str:
+    """Include a compact note about any charts shown in prior assistant turns."""
+    content = msg.get("content", "") or ""
+    charts = msg.get("charts") or []
+    if msg.get("role") == "assistant" and charts:
+        summaries = [f"{c.get('title', 'Chart')} ({', '.join(c.get('labels', []))})" for c in charts]
+        content = content + "\n[Charts shown earlier: " + "; ".join(summaries) + "]"
+    return content
+
+
 def _run_openai_loop(
     model_name: str,
     api_key: str,
@@ -376,7 +494,7 @@ def _run_openai_loop(
     default_company: dict,
     executor: ToolExecutor,
     max_steps: int,
-) -> str:
+) -> tuple[str, dict]:
     client = OpenAI(api_key=api_key)
     instructions = AGENT_SYSTEM_PROMPT + "\n\n" + _build_context_note(default_company)
     tools = [
@@ -392,8 +510,11 @@ def _run_openai_loop(
     input_items: list = []
     for msg in history[-6:]:
         if msg.get("role") in ("user", "assistant") and msg.get("content"):
-            input_items.append({"role": msg["role"], "content": msg["content"]})
+            input_items.append({"role": msg["role"], "content": _format_history_content(msg)})
     input_items.append({"role": "user", "content": question})
+
+    in_tokens = 0
+    out_tokens = 0
 
     for _ in range(max_steps):
         resp = client.responses.create(
@@ -402,14 +523,15 @@ def _run_openai_loop(
             input=input_items,
             tools=tools,
         )
+        if getattr(resp, "usage", None):
+            in_tokens += getattr(resp.usage, "input_tokens", 0) or 0
+            out_tokens += getattr(resp.usage, "output_tokens", 0) or 0
+
         fn_calls = [item for item in resp.output if getattr(item, "type", "") == "function_call"]
-
         if not fn_calls:
-            return resp.output_text or ""
+            return resp.output_text or "", {"input_tokens": in_tokens, "output_tokens": out_tokens}
 
-        # Pass the model's full output (including any private reasoning items) back unchanged
         input_items.extend(resp.output)
-
         for fc in fn_calls:
             args = json.loads(fc.arguments or "{}")
             tool_out = executor.execute(fc.name, args)
@@ -421,7 +543,6 @@ def _run_openai_loop(
                 }
             )
 
-    # Final synthesis pass if max_steps reached
     resp = client.responses.create(
         model=model_name,
         instructions=instructions,
@@ -429,7 +550,10 @@ def _run_openai_loop(
         tools=tools,
         tool_choice="none",
     )
-    return resp.output_text or ""
+    if getattr(resp, "usage", None):
+        in_tokens += getattr(resp.usage, "input_tokens", 0) or 0
+        out_tokens += getattr(resp.usage, "output_tokens", 0) or 0
+    return resp.output_text or "", {"input_tokens": in_tokens, "output_tokens": out_tokens}
 
 
 def _run_anthropic_loop(
@@ -440,7 +564,7 @@ def _run_anthropic_loop(
     default_company: dict,
     executor: ToolExecutor,
     max_steps: int,
-) -> str:
+) -> tuple[str, dict]:
     client = Anthropic(api_key=api_key)
     tools = [
         {
@@ -454,8 +578,11 @@ def _run_anthropic_loop(
     messages: list[dict] = []
     for msg in history[-6:]:
         if msg.get("role") in ("user", "assistant") and msg.get("content"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
+            messages.append({"role": msg["role"], "content": _format_history_content(msg)})
     messages.append({"role": "user", "content": question})
+
+    in_tokens = 0
+    out_tokens = 0
 
     for _ in range(max_steps):
         resp = client.messages.create(
@@ -465,10 +592,14 @@ def _run_anthropic_loop(
             tools=tools,
             messages=messages,
         )
+        if getattr(resp, "usage", None):
+            in_tokens += getattr(resp.usage, "input_tokens", 0) or 0
+            out_tokens += getattr(resp.usage, "output_tokens", 0) or 0
+
         tool_uses = [b for b in resp.content if getattr(b, "type", "") == "tool_use"]
         if not tool_uses:
             text_blocks = [b.text for b in resp.content if getattr(b, "type", "") == "text"]
-            return "\n".join(text_blocks)
+            return "\n".join(text_blocks), {"input_tokens": in_tokens, "output_tokens": out_tokens}
 
         messages.append({"role": "assistant", "content": resp.content})
         tool_results = []
@@ -491,28 +622,55 @@ def _run_anthropic_loop(
         tool_choice={"type": "none"},
         messages=messages,
     )
-    return "\n".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+    if getattr(resp, "usage", None):
+        in_tokens += getattr(resp.usage, "input_tokens", 0) or 0
+        out_tokens += getattr(resp.usage, "output_tokens", 0) or 0
+    return "\n".join(b.text for b in resp.content if getattr(b, "type", "") == "text"), {
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+    }
+
+
+def _json_schema_to_gemini(spec: dict) -> types.Schema:
+    """Recursively convert a JSON Schema property dict into google.genai.types.Schema."""
+    raw_type = str(spec.get("type", "string")).lower()
+    type_map = {
+        "object": types.Type.OBJECT,
+        "array": types.Type.ARRAY,
+        "string": types.Type.STRING,
+        "integer": types.Type.INTEGER,
+        "number": types.Type.NUMBER,
+        "boolean": types.Type.BOOLEAN,
+    }
+    kwargs: dict = {
+        "type": type_map.get(raw_type, types.Type.STRING),
+    }
+    if spec.get("description"):
+        kwargs["description"] = spec["description"]
+    if spec.get("enum"):
+        kwargs["enum"] = list(spec["enum"])
+    if spec.get("nullable"):
+        kwargs["nullable"] = True
+    if raw_type == "object" and "properties" in spec:
+        kwargs["properties"] = {
+            k: _json_schema_to_gemini(v) for k, v in spec["properties"].items()
+        }
+        if spec.get("required"):
+            kwargs["required"] = list(spec["required"])
+    elif raw_type == "array" and "items" in spec:
+        kwargs["items"] = _json_schema_to_gemini(spec["items"])
+    return types.Schema(**kwargs)
 
 
 def _gemini_tool_declarations() -> list[types.FunctionDeclaration]:
-    decls = []
-    for t in TOOL_DEFS:
-        props = {}
-        for pname, pspec in t["parameters"]["properties"].items():
-            ptype = types.Type.INTEGER if pspec["type"] == "integer" else types.Type.STRING
-            props[pname] = types.Schema(type=ptype, description=pspec.get("description", ""))
-        decls.append(
-            types.FunctionDeclaration(
-                name=t["name"],
-                description=t["description"],
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties=props,
-                    required=t["parameters"].get("required", []),
-                ),
-            )
+    return [
+        types.FunctionDeclaration(
+            name=t["name"],
+            description=t["description"],
+            parameters=_json_schema_to_gemini(t["parameters"]),
         )
-    return decls
+        for t in TOOL_DEFS
+    ]
 
 
 def _run_gemini_loop(
@@ -523,7 +681,7 @@ def _run_gemini_loop(
     default_company: dict,
     executor: ToolExecutor,
     max_steps: int,
-) -> str:
+) -> tuple[str, dict]:
     client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
         system_instruction=AGENT_SYSTEM_PROMPT + "\n\n" + _build_context_note(default_company),
@@ -533,14 +691,24 @@ def _run_gemini_loop(
     for msg in history[-6:]:
         if msg.get("role") in ("user", "assistant") and msg.get("content"):
             role = "model" if msg["role"] == "assistant" else "user"
-            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+            contents.append(
+                types.Content(role=role, parts=[types.Part.from_text(text=_format_history_content(msg))])
+            )
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=question)]))
+
+    in_tokens = 0
+    out_tokens = 0
 
     for _ in range(max_steps):
         resp = client.models.generate_content(model=model_name, contents=contents, config=config)
+        um = getattr(resp, "usage_metadata", None)
+        if um:
+            in_tokens += getattr(um, "prompt_token_count", 0) or 0
+            out_tokens += getattr(um, "candidates_token_count", 0) or 0
+
         fn_calls = resp.function_calls or []
         if not fn_calls:
-            return resp.text or ""
+            return resp.text or "", {"input_tokens": in_tokens, "output_tokens": out_tokens}
 
         if resp.candidates and resp.candidates[0].content:
             contents.append(resp.candidates[0].content)
@@ -566,7 +734,11 @@ def _run_gemini_loop(
         ),
     )
     resp = client.models.generate_content(model=model_name, contents=contents, config=final_config)
-    return resp.text or ""
+    um = getattr(resp, "usage_metadata", None)
+    if um:
+        in_tokens += getattr(um, "prompt_token_count", 0) or 0
+        out_tokens += getattr(um, "candidates_token_count", 0) or 0
+    return resp.text or "", {"input_tokens": in_tokens, "output_tokens": out_tokens}
 
 
 _CITATION_RE = re.compile(r"\[(\d+)\]")
@@ -596,7 +768,6 @@ def verify_and_filter_citations(
         return ""
 
     cleaned = _CITATION_RE.sub(_check_match, answer)
-    # Collapse any stray double spaces left behind when stripping an invalid [99]
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r" +([.,;:])", r"\1", cleaned).strip()
 
@@ -617,7 +788,7 @@ def run_agent(
     on_step: Callable[[str, str], None] | None = None,
     max_steps: int = 6,
 ) -> AgentResult:
-    """Run the multi-step tool-calling agent loop and return answer + citations + tool trace."""
+    """Run the multi-step tool-calling agent loop and return answer + citations + charts + trace."""
     t0 = time.monotonic()
     provider, model_name = parse_model_id(model_id)
     executor = ToolExecutor(
@@ -630,11 +801,11 @@ def run_agent(
     history = chat_history or []
 
     if provider == "openai":
-        answer = _run_openai_loop(model_name, api_key, question, history, default_company, executor, max_steps)
+        answer, usage = _run_openai_loop(model_name, api_key, question, history, default_company, executor, max_steps)
     elif provider == "anthropic":
-        answer = _run_anthropic_loop(model_name, api_key, question, history, default_company, executor, max_steps)
+        answer, usage = _run_anthropic_loop(model_name, api_key, question, history, default_company, executor, max_steps)
     elif provider == "gemini":
-        answer = _run_gemini_loop(model_name, api_key, question, history, default_company, executor, max_steps)
+        answer, usage = _run_gemini_loop(model_name, api_key, question, history, default_company, executor, max_steps)
     else:
         raise ValueError(f"Unsupported provider '{provider}'. Use openai, anthropic, or gemini.")
 
@@ -648,6 +819,8 @@ def run_agent(
         answer=answer,
         citations=verified_citations,
         steps=executor.steps,
+        charts=executor.charts,
         elapsed_seconds=round(time.monotonic() - t0, 1),
         indexed_new_filing=executor.indexed_new_filing,
+        usage=usage,
     )
