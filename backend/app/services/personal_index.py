@@ -1,49 +1,69 @@
 import gzip
+import io
 import json
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
-import tiktoken
 from rank_bm25 import BM25Okapi
+from tokenizers import Tokenizer
 
 from app.services.embeddings import EMBEDDING_DIM, EMBEDDING_MODEL_NAME, LocalEmbedder
 from app.services.sec import CompanyProfile
 from app.services.sec_text import extract_filing_sections, fetch_filing_html
 
 INDEX_SCHEMA_VERSION = 1
-MAX_UPLOAD_COMPRESSED_BYTES = 25 * 1024 * 1024
-MAX_UPLOAD_DECOMPRESSED_BYTES = 120 * 1024 * 1024
+MAX_UPLOAD_COMPRESSED_BYTES = 25 * 1024 * 1024      # 25 MB max upload
+MAX_UPLOAD_DECOMPRESSED_BYTES = 120 * 1024 * 1024   # 120 MB zip-bomb guard
 MAX_CHUNKS_PER_FILING = 1200
+MAX_CHUNK_TOKENS = 480                              # Strictly under BGE-small's 512-token limit
+DEFAULT_CHUNK_TOKENS = 440
+DEFAULT_OVERLAP_TOKENS = 60
+ALLOWED_URL_PREFIX = "https://www.sec.gov/"
 
-_TOKENIZER = tiktoken.get_encoding("cl100k_base")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Simple alphanumeric tokenizer for BM25 (avoids Postgres implicit-AND recall drops)."""
+    """Simple alphanumeric tokenizer for BM25."""
     return _WORD_RE.findall(text.lower())
 
 
 def chunk_section_text(
     text: str,
-    chunk_size: int = 400,
-    overlap: int = 60,
+    tokenizer: Tokenizer,
+    chunk_size: int = DEFAULT_CHUNK_TOKENS,
+    overlap: int = DEFAULT_OVERLAP_TOKENS,
 ) -> list[tuple[str, int]]:
-    """Split text into overlapping token-counted chunks: returns [(chunk_str, token_count)]."""
-    tokens = _TOKENIZER.encode(text, disallowed_special=())
-    if not tokens:
+    """
+    Split text using the embedding model's OWN tokenizer and character offsets so:
+    1) Every chunk stays strictly under 480 BGE tokens (never silently truncated at 512).
+    2) Original capitalization, punctuation, and financial table formatting are preserved intact.
+    """
+    if not text or not text.strip():
+        return []
+
+    chunk_size = min(chunk_size, MAX_CHUNK_TOKENS)
+    overlap = min(overlap, chunk_size // 2)
+
+    encoding = tokenizer.encode(text, add_special_tokens=False)
+    offsets = encoding.offsets
+    total_tokens = len(offsets)
+    if total_tokens == 0:
         return []
 
     chunks: list[tuple[str, int]] = []
-    step = chunk_size - overlap
-    for start in range(0, len(tokens), step):
-        window = tokens[start : start + chunk_size]
-        chunk_str = _TOKENIZER.decode(window).strip()
+    step = max(1, chunk_size - overlap)
+    for start in range(0, total_tokens, step):
+        end = min(start + chunk_size, total_tokens)
+        start_char = offsets[start][0]
+        end_char = offsets[end - 1][1]
+        chunk_str = text[start_char:end_char].strip()
         if chunk_str:
-            chunks.append((chunk_str, len(window)))
-        if start + chunk_size >= len(tokens):
+            chunks.append((chunk_str, end - start))
+        if end >= total_tokens:
             break
     return chunks
 
@@ -114,8 +134,8 @@ def index_company_filing(
     progress_cb: Callable[[str, float], None] | None = None,
 ) -> tuple[IndexedFiling, bool]:
     """
-    Download, section-parse, chunk, and locally embed a company's latest 10-K into `index`.
-    Returns (IndexedFiling, newly_added).
+    Download, section-parse, BGE-token-chunk (<480 tokens), and locally embed a company's
+    latest 10-K into `index`. Returns (IndexedFiling, newly_added).
     """
     if profile.status != "ok" or not profile.latest_10k:
         raise ValueError(profile.status_message or f"{profile.ticker} has no 10-K available.")
@@ -135,9 +155,9 @@ def index_company_filing(
         progress_cb(f"Parsing real 10-K sections & tables for {profile.ticker}...", 0.35)
     sections = extract_filing_sections(html)
 
-    raw_chunks: list[tuple[str, str]] = []  # (section_name, chunk_text)
+    raw_chunks: list[tuple[str, str]] = []
     for sec_name, sec_text in sections:
-        for content, _ in chunk_section_text(sec_text):
+        for content, _ in chunk_section_text(sec_text, embedder.chunk_tokenizer):
             raw_chunks.append((sec_name, content))
             if len(raw_chunks) >= MAX_CHUNKS_PER_FILING:
                 break
@@ -155,7 +175,6 @@ def index_company_filing(
     report_date = f10k.get("report_date") or ""
 
     for i, ((sec_name, content), vec) in enumerate(zip(raw_chunks, vectors)):
-        # Round to 4 decimals: cuts serialized index size ~50% with negligible cosine loss
         compact_vec = [round(float(x), 4) for x in vec.tolist()]
         index.chunks.append(
             IndexedChunk(
@@ -192,7 +211,48 @@ def index_company_filing(
     return filing, True
 
 
-# --- Safe Portable Index Serialization (.json.gz, NEVER pickle) ---
+# --- Safe Portable Index Serialization & Streaming Validation (.json.gz, NEVER pickle) ---
+def _validate_sec_url(url: str) -> str:
+    if not isinstance(url, str) or not url.startswith(ALLOWED_URL_PREFIX):
+        raise ValueError(f"Filing link must start with '{ALLOWED_URL_PREFIX}'.")
+    return url
+
+
+def _safe_decompress_bytes(
+    raw_bytes: bytes,
+    *,
+    max_decompressed_bytes: int = MAX_UPLOAD_DECOMPRESSED_BYTES,
+    chunk_read_size: int = 65536,
+) -> bytes:
+    """
+    Stream-decompress gzip in small pieces and abort immediately if total bytes exceed
+    `max_decompressed_bytes` (prevents zip-bomb memory exhaustion).
+    """
+    if raw_bytes[:2] != b"\x1f\x8b":
+        if len(raw_bytes) > max_decompressed_bytes:
+            raise ValueError("Index file exceeds maximum allowed size.")
+        return raw_bytes
+
+    out = bytearray()
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
+            while True:
+                piece = gz.read(chunk_read_size)
+                if not piece:
+                    break
+                if len(out) + len(piece) > max_decompressed_bytes:
+                    raise ValueError(
+                        f"Decompressed index exceeds safety limit ({max_decompressed_bytes // (1024 * 1024)} MB)."
+                    )
+                out.extend(piece)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Could not decompress index file: {exc}") from exc
+
+    return bytes(out)
+
+
 def serialize_index(index: PersonalIndex) -> bytes:
     """Serialize PersonalIndex into a compact gzipped JSON file (never includes API keys)."""
     payload = {
@@ -234,24 +294,24 @@ def serialize_index(index: PersonalIndex) -> bytes:
     return gzip.compress(raw_json, compresslevel=6)
 
 
-def validate_and_load_index(raw_bytes: bytes) -> PersonalIndex:
-    """Safely validate size, format, schema version, and vector dimensions before loading."""
+def validate_and_load_index(
+    raw_bytes: bytes,
+    *,
+    max_compressed_bytes: int = MAX_UPLOAD_COMPRESSED_BYTES,
+    max_decompressed_bytes: int = MAX_UPLOAD_DECOMPRESSED_BYTES,
+) -> PersonalIndex:
+    """
+    Safely validate size (streaming unzip), JSON schema, SEC.gov URLs, embedding dims,
+    and exact chunk counts per filing before loading into session state.
+    """
     if not raw_bytes:
         raise ValueError("Uploaded file is empty.")
-    if len(raw_bytes) > MAX_UPLOAD_COMPRESSED_BYTES:
-        raise ValueError("Index file is too large (max 25 MB).")
+    if len(raw_bytes) > max_compressed_bytes:
+        raise ValueError(f"Index file is too large (max {max_compressed_bytes // (1024 * 1024)} MB).")
 
-    try:
-        # Accept either .json.gz (gzipped) or plain .json
-        if raw_bytes[:2] == b"\x1f\x8b":
-            decompressed = gzip.decompress(raw_bytes)
-        else:
-            decompressed = raw_bytes
-    except Exception as exc:
-        raise ValueError(f"Could not decompress index file: {exc}") from exc
-
-    if len(decompressed) > MAX_UPLOAD_DECOMPRESSED_BYTES:
-        raise ValueError("Decompressed index exceeds safety limit (120 MB).")
+    decompressed = _safe_decompress_bytes(
+        raw_bytes, max_decompressed_bytes=max_decompressed_bytes
+    )
 
     try:
         data = json.loads(decompressed.decode("utf-8"))
@@ -276,45 +336,54 @@ def validate_and_load_index(raw_bytes: bytes) -> PersonalIndex:
         raise ValueError("Index must contain 'filings' and 'chunks' lists.")
 
     filings: list[IndexedFiling] = []
+    expected_counts: dict[tuple[str, str], int] = {}
     for f in raw_filings:
         if not isinstance(f, dict):
             raise ValueError("Invalid filing entry in index.")
-        filings.append(
-            IndexedFiling(
-                cik=str(f["cik"]),
-                ticker=str(f["ticker"]),
-                company_name=str(f["company_name"]),
-                form=str(f["form"]),
-                fiscal_year=int(f["fiscal_year"]),
-                report_date=str(f["report_date"]),
-                accession_number=str(f["accession_number"]),
-                url=str(f["url"]),
-                chunk_count=int(f["chunk_count"]),
-            )
+        url = _validate_sec_url(f.get("url", ""))
+        filing = IndexedFiling(
+            cik=str(f["cik"]),
+            ticker=str(f["ticker"]),
+            company_name=str(f["company_name"]),
+            form=str(f["form"]),
+            fiscal_year=int(f["fiscal_year"]),
+            report_date=str(f["report_date"]),
+            accession_number=str(f["accession_number"]),
+            url=url,
+            chunk_count=int(f["chunk_count"]),
         )
+        filings.append(filing)
+        key = (filing.cik, filing.url)
+        expected_counts[key] = expected_counts.get(key, 0) + filing.chunk_count
 
     chunks: list[IndexedChunk] = []
+    actual_counts: Counter[tuple[str, str]] = Counter()
     for c in raw_chunks:
         if not isinstance(c, dict):
             raise ValueError("Invalid chunk entry in index.")
+        url = _validate_sec_url(c.get("url", ""))
         emb = c.get("embedding")
         if not isinstance(emb, list) or len(emb) != EMBEDDING_DIM:
             raise ValueError("Chunk embedding is missing or has wrong dimension.")
-        chunks.append(
-            IndexedChunk(
-                chunk_id=str(c["chunk_id"]),
-                cik=str(c["cik"]),
-                ticker=str(c["ticker"]),
-                company_name=str(c["company_name"]),
-                form=str(c["form"]),
-                fiscal_year=int(c["fiscal_year"]),
-                report_date=str(c["report_date"]),
-                section=str(c["section"]),
-                url=str(c["url"]),
-                content=str(c["content"]),
-                embedding=[float(x) for x in emb],
-            )
+        chunk = IndexedChunk(
+            chunk_id=str(c["chunk_id"]),
+            cik=str(c["cik"]),
+            ticker=str(c["ticker"]),
+            company_name=str(c["company_name"]),
+            form=str(c["form"]),
+            fiscal_year=int(c["fiscal_year"]),
+            report_date=str(c["report_date"]),
+            section=str(c["section"]),
+            url=url,
+            content=str(c["content"]),
+            embedding=[float(x) for x in emb],
         )
+        chunks.append(chunk)
+        actual_counts[(chunk.cik, chunk.url)] += 1
+
+    # Verify declared chunk_count matches actual chunks for every filing (and no orphan chunks)
+    if dict(actual_counts) != expected_counts:
+        raise ValueError("Index chunk counts do not match the listed filings.")
 
     return PersonalIndex(
         embedding_model=EMBEDDING_MODEL_NAME,
@@ -334,7 +403,7 @@ def hybrid_search_index(
     top_k: int = 5,
     ticker: str | None = None,
     rrf_k: int = 60,
-    mode: str = "hybrid",  # "hybrid" | "vector" | "bm25" (used in Page 7 eval!)
+    mode: str = "hybrid",
 ) -> list[SearchHit]:
     """
     Search the user's in-memory PersonalIndex combining:
@@ -353,7 +422,6 @@ def hybrid_search_index(
     n = len(candidates)
     pool_k = min(n, max(top_k * 4, 20))
 
-    # 1. Dense Vector Ranking
     vector_ranks: dict[int, int] = {}
     if mode in ("hybrid", "vector"):
         matrix = np.asarray([c.embedding for c in candidates], dtype=np.float32)
@@ -363,7 +431,6 @@ def hybrid_search_index(
         for rank, idx in enumerate(top_vec_idxs, start=1):
             vector_ranks[int(idx)] = rank
 
-    # 2. Sparse BM25 Ranking
     bm25_ranks: dict[int, int] = {}
     if mode in ("hybrid", "bm25"):
         tokenized_corpus = [tokenize_for_bm25(c.content) for c in candidates]
@@ -379,7 +446,6 @@ def hybrid_search_index(
             for rank, idx in enumerate(ranked_bm25, start=1):
                 bm25_ranks[idx] = rank
 
-    # 3. Reciprocal Rank Fusion
     all_idxs = set(vector_ranks) | set(bm25_ranks)
     hits: list[SearchHit] = []
     for idx in all_idxs:

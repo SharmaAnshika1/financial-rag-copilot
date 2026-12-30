@@ -1,12 +1,10 @@
 import re
-import time
 
-import httpx
 from bs4 import BeautifulSoup
 
-from app.services.sec import SEC_HEADERS
+from app.services.sec import sec_get_text
 
-# Canonical 10-K item labels so citations always show clean, human-readable section names
+# Complete Form 10-K canonical section labels (Items 1 through 15)
 ITEM_LABELS: dict[str, str] = {
     "1": "Item 1. Business",
     "1A": "Item 1A. Risk Factors",
@@ -22,36 +20,38 @@ ITEM_LABELS: dict[str, str] = {
     "8": "Item 8. Financial Statements and Supplementary Data",
     "9": "Item 9. Changes in and Disagreements With Accountants",
     "9A": "Item 9A. Controls and Procedures",
+    "9B": "Item 9B. Other Information",
+    "9C": "Item 9C. Disclosure Regarding Foreign Jurisdictions That Prevent Inspections",
+    "10": "Item 10. Directors, Executive Officers and Corporate Governance",
+    "11": "Item 11. Executive Compensation",
+    "12": "Item 12. Security Ownership of Certain Beneficial Owners and Management",
+    "13": "Item 13. Certain Relationships and Related Transactions",
+    "14": "Item 14. Principal Accountant Fees and Services",
+    "15": "Item 15. Exhibits and Financial Statement Schedules",
 }
 
-# Matches standalone heading lines like "Item 1A. Risk Factors" or "ITEM 7."
+# Matches standalone heading lines from Item 1 through Item 15 (including 1A-1C, 7A, 9A-9C)
 _ITEM_HEADING_RE = re.compile(
-    r"^(?:part\s+[ivx]+\s*[—\-–:]\s*)?item\s+(1[abc]?|7a?|9[ab]?|[2-68])\b[\.\:\-\s]*(.*)$",
+    r"^(?:part\s+[ivx]+\s*[—\-–:]\s*)?item\s+(1[0-5]|1[abc]?|7a?|9[abc]?|[2-68])\b[\.\:\-\s]*(.*)$",
     re.IGNORECASE,
 )
 
 
 def fetch_filing_html(url: str) -> str:
-    """Download the raw SEC filing HTML politely (respecting SEC User-Agent policy)."""
-    time.sleep(0.12)
-    with httpx.Client(headers=SEC_HEADERS, timeout=45.0, follow_redirects=True) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return resp.text
+    """Download the raw SEC filing HTML using the shared thread-safe SEC rate limiter."""
+    return sec_get_text(url, timeout=45.0)
 
 
 def html_to_clean_lines(html: str) -> list[str]:
     """
     Convert SEC 10-K/10-Q HTML into clean readable lines while PRESERVING financial tables
-    and short numeric figures (fixing v1's bug that dropped lines < 25 chars).
+    and short numeric figures.
     """
     soup = BeautifulSoup(html, "html.parser")
 
-    # Remove non-visible XBRL metadata, scripts, and CSS
     for tag in soup(["script", "style", "noscript", "ix:header", "ix:hidden"]):
         tag.decompose()
 
-    # Format HTML table rows as pipe-separated lines so table numbers stay intact with their row labels
     for table in soup.find_all("table"):
         row_lines: list[str] = []
         for tr in table.find_all("tr"):
@@ -68,7 +68,6 @@ def html_to_clean_lines(html: str) -> list[str]:
     lines: list[str] = []
     for raw in raw_text.splitlines():
         cleaned = re.sub(r"\s+", " ", raw).strip()
-        # Keep short lines (table numbers, headings!) — only drop empty or single-char noise
         if len(cleaned) >= 2 and not re.fullmatch(r"[\-\—\_\=\.\,\|\s]+", cleaned):
             lines.append(cleaned)
     return lines
@@ -76,23 +75,20 @@ def html_to_clean_lines(html: str) -> list[str]:
 
 def extract_filing_sections(html: str) -> list[tuple[str, str]]:
     """
-    Parse the FULL filing into real (section_name, section_text) tuples without arbitrary
-    160k-character truncation. Distinguishes real section bodies from short Table of Contents links.
+    Parse the FULL filing into real (section_name, section_text) tuples across Items 1-15,
+    skipping Table of Contents stubs.
     """
     lines = html_to_clean_lines(html)
     if not lines:
         return []
 
-    # Step 1: Identify candidate heading line indices
     headings: list[tuple[int, str]] = []
     for idx, line in enumerate(lines):
-        # Headings are reasonably short; avoid matching mid-paragraph sentences referencing "Item 7"
         if len(line) > 140:
             continue
         match = _ITEM_HEADING_RE.match(line)
         if not match:
             continue
-        # Skip Table of Contents lines ending in a page number like "Item 1A. Risk Factors | 12"
         if "|" in line and re.search(r"\|\s*\d+\s*$", line):
             continue
         item_key = match.group(1).upper()
@@ -102,10 +98,8 @@ def extract_filing_sections(html: str) -> list[tuple[str, str]]:
     if not headings:
         return [("Filing Full Text", "\n".join(lines))]
 
-    # Step 2: Slice lines between consecutive headings, merging body spans and skipping tiny TOC echoes
     raw_sections: list[tuple[str, str]] = []
 
-    # Keep cover / preamble text before the first Item if meaningful
     if headings[0][0] > 0:
         preamble = "\n".join(lines[: headings[0][0]]).strip()
         if len(preamble) >= 200:
@@ -114,14 +108,12 @@ def extract_filing_sections(html: str) -> list[tuple[str, str]]:
     for pos, (start_idx, sec_name) in enumerate(headings):
         end_idx = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
         body = "\n".join(lines[start_idx:end_idx]).strip()
-        # Skip tiny Table-of-Contents stubs (< 250 chars) so real sections take precedence
         if len(body) >= 250:
             raw_sections.append((sec_name, body))
 
     if not raw_sections:
         return [("Filing Full Text", "\n".join(lines))]
 
-    # Merge consecutive blocks that share the exact same section label
     merged: list[tuple[str, str]] = []
     for sec_name, body in raw_sections:
         if merged and merged[-1][0] == sec_name:

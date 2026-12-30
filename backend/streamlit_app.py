@@ -14,7 +14,7 @@ from app.services.financials import (
     format_percent,
     format_yoy_change,
 )
-from app.services.llm import SUGGESTED_MODELS, test_tool_calling
+from app.services.llm import SUGGESTED_MODELS, format_provider_error, test_tool_calling
 from app.services.personal_index import (
     PersonalIndex,
     index_company_filing,
@@ -35,9 +35,6 @@ st.set_page_config(
     page_title="Filings copilot",
     layout="wide",
 )
-
-
-# --- Shared Public Caches (NEVER store API keys, chats, or user indexes here!) ---
 @st.cache_data(ttl=86400)
 def get_sec_directory() -> list[CompanyRecord]:
     """Cached 24h: public SEC list of all US tickers and CIKs."""
@@ -81,7 +78,7 @@ def render_key_figures(profile: CompanyProfile) -> None:
     col_rev, col_gm, col_ni = st.columns(3)
     with col_rev:
         st.metric(
-            label=f"Revenue, FY{latest.fiscal_year}",
+            label=f"Revenue, FY{latest.fiscal_year} (ended {latest.period_end})",
             value=format_currency(latest.revenue),
             delta=format_yoy_change(latest.revenue, prev.revenue if prev else None),
             border=True,
@@ -103,7 +100,7 @@ def render_key_figures(profile: CompanyProfile) -> None:
 
     rev_rows = [
         {
-            "period": f"FY{row.fiscal_year}",
+            "period": f"FY{row.fiscal_year} ({row.period_end})",
             "revenue_b": round(row.revenue / 1e9, 2),
         }
         for row in fin.annual[-3:]
@@ -115,7 +112,7 @@ def render_key_figures(profile: CompanyProfile) -> None:
         st.echarts_chart(
             {
                 "tooltip": {"trigger": "axis", "valueFormatter": "$%.2fB"},
-                "grid": {"left": 70, "right": 75, "top": 12, "bottom": 12},
+                "grid": {"left": 140, "right": 75, "top": 12, "bottom": 12},
                 "dataset": {"source": rev_df},
                 "xAxis": {"type": "value", "show": False},
                 "yAxis": {"type": "category"},
@@ -140,17 +137,22 @@ def render_citations(citations: list[dict]) -> None:
         for c in citations:
             with st.container(border=True):
                 sec_link = f" · [Open on SEC.gov]({c['url']})" if c.get("url") else ""
+                period = f"ended {c['report_date']}" if c.get("report_date") else f"FY{c['fiscal_year']}"
                 st.markdown(
                     f"**[{c['source_number']}] {c['ticker']} — {c['company_name']}** "
-                    f"(`{c['filing_type']} FY{c['fiscal_year']}`){sec_link}"
+                    f"(`{c['filing_type']}, {period}`){sec_link}"
                 )
-                st.caption(
-                    f"Section: {c.get('section') or 'Filing Text'}  |  "
-                    f"RRF score: {c['rrf_score']}  |  "
-                    f"Vector rank: {c['vector_rank']}  |  "
-                    f"BM25 rank: {c.get('bm25_rank')}"
-                )
-                st.markdown(c["snippet"])
+                if c.get("rrf_score") is not None:
+                    st.caption(
+                        f"Section: {c.get('section') or 'Filing Text'}  |  "
+                        f"RRF score: {c['rrf_score']}  |  "
+                        f"Vector rank: {c['vector_rank']}  |  "
+                        f"BM25 rank: {c.get('bm25_rank')}"
+                    )
+                else:
+                    st.caption(f"Source: {c.get('section') or 'SEC XBRL Company Facts'}")
+                # Render passages as plain text (never Markdown) to prevent link/HTML injection
+                st.text(c["snippet"])
 
 
 def company_suggestions(ticker: str, name: str) -> dict[str, str]:
@@ -221,20 +223,13 @@ with st.sidebar:
     )
     st.caption("Stays in this session only.")
 
-    model_choice = st.selectbox(
+    st.selectbox(
         "Model",
-        options=[*SUGGESTED_MODELS, "Custom (provider/model)..."],
-        index=0,
+        options=SUGGESTED_MODELS,
+        accept_new_options=True,
+        key="model_id",
+        help="Pick a tested model or type any 'provider/model' ID.",
     )
-    if model_choice == "Custom (provider/model)...":
-        active_model = st.text_input(
-            "Custom model ID",
-            placeholder="e.g. openai/gpt-4o-mini",
-            value=st.session_state.model_id,
-        )
-    else:
-        active_model = model_choice
-    st.session_state.model_id = active_model
 
     if st.button("Test connection", icon=":material/bolt:", width="stretch"):
         with st.spinner("Sending a small tool-calling test request..."):
@@ -469,7 +464,7 @@ if prompt:
                 elapsed = result.elapsed_seconds
             except Exception as exc:
                 thinking.update(label="Agent error", state="error")
-                answer = f"Error: {exc}"
+                answer = format_provider_error(exc)
                 citations = []
                 steps = []
                 elapsed = None

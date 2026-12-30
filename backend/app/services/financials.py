@@ -4,7 +4,6 @@ from datetime import date
 from app.services.sec import sec_get_json
 
 # Ordered US-GAAP XBRL tag fallbacks per metric (highest priority first).
-# Companies often switch tags across years or industries, so we never rely on a single tag.
 REVENUE_TAGS = [
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "Revenues",
@@ -62,8 +61,8 @@ class AnnualSummary:
 class CompanyFinancials:
     cik: str
     entity_name: str
-    annual: list[AnnualSummary]  # Sorted oldest -> newest (e.g. FY2022..FY2025)
-    quarterly: list[dict]        # Recent 10-Q quarters for Page 6 agent tool
+    annual: list[AnnualSummary]  # Sorted oldest -> newest by period_end
+    quarterly: list[dict]        # Recent 10-Q quarters
 
 
 def _parse_iso(date_str: str | None) -> date | None:
@@ -75,18 +74,30 @@ def _parse_iso(date_str: str | None) -> date | None:
         return None
 
 
-def _extract_annual_series(us_gaap: dict, tags: list[str]) -> dict[int, MetricPoint]:
+def infer_fiscal_year(end_d: date) -> int:
     """
-    Extract one clean annual (10-K) value per fiscal year across an ordered list of XBRL tags.
+    Derive the fiscal year label from a period's end date.
+    A 52/53-week fiscal year ending in the first 7 days of January (e.g., JNJ's FY2022
+    ending 2023-01-01) belongs to the prior calendar year so it never collides with FY2023
+    ending 2023-12-31.
+    """
+    if end_d.month == 1 and end_d.day <= 7:
+        return end_d.year - 1
+    return end_d.year
+
+
+def _extract_annual_series(us_gaap: dict, tags: list[str]) -> dict[str, MetricPoint]:
+    """
+    Extract one clean annual (10-K) value per full `period_end` date across ordered XBRL tags.
 
     Key XBRL rules handled here:
     1. Only keep true full-year durations (300-400 days) from 10-K / 10-K/A filings.
-    2. Key by the period's own `end` date year (NOT `item["fy"]`, which is the filing year
-       and would collide comparative prior years inside the same 10-K!).
+    2. Key by the full `end` ISO date (NOT calendar year alone!), so 52/53-week filers with
+       two year-ends in one calendar year (e.g. JNJ: 2023-01-01 and 2023-12-31) never overwrite each other.
     3. Higher-priority tags take precedence; within the same tag, the newest `filed` date wins
        so restated comparative figures always match the latest 10-K.
     """
-    by_year: dict[int, tuple[int, MetricPoint]] = {}  # fy -> (tag_priority, MetricPoint)
+    by_end: dict[str, tuple[int, MetricPoint]] = {}  # end_iso -> (tag_priority, MetricPoint)
 
     for priority, tag in enumerate(tags):
         fact = us_gaap.get(tag)
@@ -110,29 +121,28 @@ def _extract_annual_series(us_gaap: dict, tags: list[str]) -> dict[int, MetricPo
             if not (300 <= duration_days <= 400):
                 continue
 
-            fy = end_d.year
+            end_iso = end_d.isoformat()
             point = MetricPoint(
-                fiscal_year=fy,
+                fiscal_year=infer_fiscal_year(end_d),
                 value=float(val),
                 start=start_d.isoformat(),
-                end=end_d.isoformat(),
+                end=end_iso,
                 filed=filed,
                 form=form,
                 tag=tag,
             )
 
-            existing = by_year.get(fy)
+            existing = by_end.get(end_iso)
             if existing is None:
-                by_year[fy] = (priority, point)
+                by_end[end_iso] = (priority, point)
             else:
                 prev_priority, prev_point = existing
-                # Prefer higher-priority tag; if same tag, prefer the most recently filed 10-K
                 if priority < prev_priority or (
                     priority == prev_priority and point.filed > prev_point.filed
                 ):
-                    by_year[fy] = (priority, point)
+                    by_end[end_iso] = (priority, point)
 
-    return {fy: pt for fy, (_, pt) in by_year.items()}
+    return {end_iso: pt for end_iso, (_, pt) in by_end.items()}
 
 
 def _extract_quarterly_revenue(us_gaap: dict, tags: list[str], limit: int = 8) -> list[dict]:
@@ -177,9 +187,8 @@ def _extract_quarterly_revenue(us_gaap: dict, tags: list[str], limit: int = 8) -
     return quarters[-limit:]
 
 
-def fetch_company_financials(cik: str, years: int = 5) -> CompanyFinancials:
-    """Fetch structured annual & quarterly XBRL financials from SEC EDGAR Company Facts API."""
-    data = sec_get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
+def parse_company_financials(cik: str, data: dict, years: int = 5) -> CompanyFinancials:
+    """Pure parser (offline-testable) turning SEC companyfacts JSON into CompanyFinancials."""
     entity_name = data.get("entityName", "")
     us_gaap = data.get("facts", {}).get("us-gaap", {})
 
@@ -189,30 +198,30 @@ def fetch_company_financials(cik: str, years: int = 5) -> CompanyFinancials:
     op_series = _extract_annual_series(us_gaap, OPERATING_INCOME_TAGS)
     ni_series = _extract_annual_series(us_gaap, NET_INCOME_TAGS)
 
-    all_years = sorted(set(rev_series) | set(ni_series))
-    recent_years = all_years[-years:]
+    all_ends = sorted(set(rev_series) | set(ni_series))
+    recent_ends = all_ends[-years:]
 
     annual: list[AnnualSummary] = []
-    for fy in recent_years:
-        rev_pt = rev_series.get(fy)
-        gp_pt = gp_series.get(fy)
-        cost_pt = cost_series.get(fy)
-        op_pt = op_series.get(fy)
-        ni_pt = ni_series.get(fy)
+    for end_iso in recent_ends:
+        rev_pt = rev_series.get(end_iso)
+        gp_pt = gp_series.get(end_iso)
+        cost_pt = cost_series.get(end_iso)
+        op_pt = op_series.get(end_iso)
+        ni_pt = ni_series.get(end_iso)
 
         rev_val = rev_pt.value if rev_pt else None
         gp_val = gp_pt.value if gp_pt else None
-        # Fallback: calculate Gross Profit = Revenue - Cost of Revenue when GrossProfit tag is absent
         if gp_val is None and rev_val is not None and cost_pt is not None:
             gp_val = rev_val - cost_pt.value
 
         gross_margin = (gp_val / rev_val) if (gp_val is not None and rev_val and rev_val > 0) else None
-        period_end = (rev_pt or ni_pt).end if (rev_pt or ni_pt) else f"{fy}-12-31"
+        ref_pt = rev_pt or ni_pt
+        fy = ref_pt.fiscal_year if ref_pt else infer_fiscal_year(date.fromisoformat(end_iso))
 
         annual.append(
             AnnualSummary(
                 fiscal_year=fy,
-                period_end=period_end,
+                period_end=end_iso,
                 revenue=rev_val,
                 gross_profit=gp_val,
                 gross_margin=gross_margin,
@@ -228,6 +237,12 @@ def fetch_company_financials(cik: str, years: int = 5) -> CompanyFinancials:
         annual=annual,
         quarterly=quarterly,
     )
+
+
+def fetch_company_financials(cik: str, years: int = 5) -> CompanyFinancials:
+    """Fetch structured annual & quarterly XBRL financials from SEC EDGAR Company Facts API."""
+    data = sec_get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
+    return parse_company_financials(cik, data, years=years)
 
 
 # --- Formatting Helpers (Pure Python — Zero LLM Math) ---
