@@ -11,6 +11,7 @@ from app.services.personal_index import (
     IndexedFiling,
     PersonalIndex,
     chunk_section_text,
+    merge_index,
     serialize_index,
     validate_and_load_index,
 )
@@ -128,3 +129,49 @@ def test_bge_tokenizer_chunking_stays_under_480_tokens_and_preserves_formatting(
         assert actual <= MAX_CHUNK_TOKENS
         # Verify original capitalization & dollar sign are preserved (not WordPiece-decoded!)
         assert "$" in text_chunk or "Automotive" in text_chunk
+
+
+def test_merge_index_adds_new_filings_without_replacing_existing():
+    existing = _sample_valid_index()
+    existing.downloaded = True
+
+    incoming = PersonalIndex(
+        filings=[
+            # Duplicate TSLA filing should be skipped
+            existing.filings[0],
+            # New AAPL filing should be added without removing TSLA
+            IndexedFiling(
+                cik="0000320193",
+                ticker="AAPL",
+                company_name="Apple Inc.",
+                form="10-K",
+                fiscal_year=2026,
+                report_date="2026-09-26",
+                accession_number="0000320193-26-000100",
+                url="https://www.sec.gov/Archives/edgar/data/320193/test/aapl.htm",
+                chunk_count=1,
+            ),
+        ],
+        chunks=[
+            existing.chunks[0],
+            IndexedChunk(
+                chunk_id="AAPL_2026_0",
+                cik="0000320193",
+                ticker="AAPL",
+                company_name="Apple Inc.",
+                form="10-K",
+                fiscal_year=2026,
+                report_date="2026-09-26",
+                section="Item 7. Management's Discussion and Analysis (MD&A)",
+                url="https://www.sec.gov/Archives/edgar/data/320193/test/aapl.htm",
+                content="Services revenue grew 14% year over year.",
+                embedding=[0.0] * EMBEDDING_DIM,
+            ),
+        ],
+    )
+
+    added = merge_index(existing, incoming)
+    assert added == 1
+    assert existing.tickers() == ["AAPL", "TSLA"]
+    assert len(existing.chunks) == 2
+    assert existing.downloaded is False

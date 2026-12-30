@@ -126,6 +126,57 @@ class PersonalIndex:
     def tickers(self) -> list[str]:
         return sorted({f.ticker.upper() for f in self.filings})
 
+    def remove_filing(self, cik: str, accession_number: str) -> bool:
+        """Remove one filing and its chunks from the session index."""
+        target_filing = next(
+            (f for f in self.filings if f.cik == cik and f.accession_number == accession_number),
+            None,
+        )
+        if target_filing is None:
+            return False
+        self.filings = [
+            f for f in self.filings if not (f.cik == cik and f.accession_number == accession_number)
+        ]
+        self.chunks = [
+            c
+            for c in self.chunks
+            if not (
+                c.cik == target_filing.cik
+                and c.form == target_filing.form
+                and c.report_date == target_filing.report_date
+            )
+        ]
+        self.downloaded = False
+        return True
+
+
+def merge_index(target: PersonalIndex, incoming: PersonalIndex) -> int:
+    """
+    Add filings and chunks from `incoming` into `target` without replacing existing ones.
+    Returns the number of newly added filings.
+    """
+    if incoming.embedding_model != target.embedding_model or incoming.embedding_dim != target.embedding_dim:
+        raise ValueError(
+            f"Incompatible embedding model '{incoming.embedding_model}' (dim {incoming.embedding_dim})."
+        )
+
+    added_filings = 0
+    for filing in incoming.filings:
+        if target.has_filing(filing.cik, filing.accession_number):
+            continue
+        matching_chunks = [
+            c
+            for c in incoming.chunks
+            if c.cik == filing.cik and c.form == filing.form and c.report_date == filing.report_date
+        ]
+        target.filings.append(filing)
+        target.chunks.extend(matching_chunks)
+        added_filings += 1
+
+    if added_filings > 0:
+        target.downloaded = False
+    return added_filings
+
 
 def index_company_filing(
     index: PersonalIndex,
