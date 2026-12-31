@@ -34,16 +34,15 @@ def _render_financial_panels(profile: CompanyProfile) -> None:
     latest = fin.annual[-1]
     prev = fin.annual[-2] if len(fin.annual) >= 2 else None
 
-    col_rev, col_gm, col_ni = st.columns(3)
-    with col_rev:
+    st.caption(f"Latest fiscal year: **FY{latest.fiscal_year}** (ended `{latest.period_end}`)")
+    with st.grid(3, min_column_width=185):
         st.metric(
-            label=f"Revenue, FY{latest.fiscal_year} (ended {latest.period_end})",
+            label=f"Revenue (FY{latest.fiscal_year})",
             value=format_currency(latest.revenue),
             delta=format_yoy_change(latest.revenue, prev.revenue if prev else None),
             border=True,
             height="stretch",
         )
-    with col_gm:
         st.metric(
             label="Gross margin",
             value=format_percent(latest.gross_margin),
@@ -51,7 +50,6 @@ def _render_financial_panels(profile: CompanyProfile) -> None:
             border=True,
             height="stretch",
         )
-    with col_ni:
         st.metric(
             label="Net income",
             value=format_currency(latest.net_income),
@@ -92,16 +90,16 @@ def _render_financial_panels(profile: CompanyProfile) -> None:
             alt=f"{profile.name} annual revenue in billions from {first_fy} to {last_fy}",
         )
 
-    # Full annual table directly from SEC XBRL
+    # Full annual table directly from SEC XBRL (compact column headers fit cleanly without clipping)
     table_rows = []
     for row in reversed(fin.annual):
         table_rows.append(
             {
-                "Fiscal year": f"FY{row.fiscal_year}",
-                "Period ended": row.period_end,
+                "FY": f"FY{row.fiscal_year}",
+                "Ended": row.period_end,
                 "Revenue": format_currency(row.revenue),
                 "Gross profit": format_currency(row.gross_profit),
-                "Gross margin": format_percent(row.gross_margin),
+                "Margin": format_percent(row.gross_margin),
                 "Net income": format_currency(row.net_income),
             }
         )
@@ -119,7 +117,7 @@ def render_figures_view() -> None:
 
     search_query = st.text_input(
         "Search US company by name or ticker",
-        placeholder="For example: Apple, TSLA, Johnson & Johnson, JPM, NVDA, SPY, or TSM",
+        placeholder="e.g. Apple, TSLA, JNJ, JPM, NVDA, SPY, TSM",
         key="figures_search_query",
     )
 

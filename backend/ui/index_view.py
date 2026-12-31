@@ -32,15 +32,15 @@ def render_index_view() -> None:
     personal_index: PersonalIndex = st.session_state.personal_index
     directory = get_sec_directory()
 
-    # --- Top action cards: Index a company | Quick actions ---
-    col_add, col_manage = st.columns([3, 2])
+    # --- Top action cards: responsive 2-column grid (reflows cleanly on narrower screens) ---
+    grid = st.grid(2, min_column_width=290)
 
-    with col_add:
+    with grid.cell():
         with st.container(border=True, height="stretch"):
             st.subheader("Add a company's 10-K")
             q = st.text_input(
                 "Company name or ticker",
-                placeholder="For example: NVDA, MSFT, JNJ, AMZN",
+                placeholder="e.g. NVDA, MSFT, JNJ, AMZN",
                 key="index_search_query",
             )
             if q.strip():
@@ -91,7 +91,7 @@ def render_index_view() -> None:
                                 prog.empty()
                                 st.error(f"Could not index {profile.ticker}: {exc}")
 
-    with col_manage:
+    with grid.cell():
         with st.container(border=True, height="stretch"):
             st.subheader("Sample & portable files")
 
@@ -170,14 +170,12 @@ def render_index_view() -> None:
     # --- Indexed filings list ---
     st.space("small")
     with st.container(border=True):
-        col_head, col_clear = st.columns([4, 1], vertical_alignment="center")
-        with col_head:
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader(
                 f"Indexed filings ({len(personal_index.filings)} filings · {len(personal_index.chunks)} chunks)"
             )
-        with col_clear:
             if personal_index.filings:
-                if st.button("Clear all", icon=":material/delete:", width="stretch"):
+                if st.button("Clear all", icon=":material/delete:"):
                     st.session_state.personal_index = PersonalIndex()
                     st.session_state.prepared_download_bytes = None
                     st.session_state.prepared_download_sig = None
@@ -197,20 +195,18 @@ def render_index_view() -> None:
 
             for f in list(personal_index.filings):
                 with st.container(border=True):
-                    col_f, col_rm = st.columns([5, 1], vertical_alignment="center")
-                    with col_f:
-                        st.markdown(
-                            f"**{f.ticker} — {f.company_name}** (`{f.form}`, ended `{f.report_date}`)"
-                        )
-                        st.caption(
-                            f"{f.chunk_count} chunks · [Open on SEC.gov]({f.url})"
-                        )
-                    with col_rm:
+                    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                        with st.container():
+                            st.markdown(
+                                f"**{f.ticker} — {f.company_name}** (`{f.form}`, ended `{f.report_date}`)"
+                            )
+                            st.caption(
+                                f"{f.chunk_count} chunks · [Open on SEC.gov]({f.url})"
+                            )
                         if st.button(
                             "Remove",
                             key=f"remove_{f.cik}_{f.accession_number}",
                             icon=":material/close:",
-                            width="stretch",
                         ):
                             personal_index.remove_filing(f.cik, f.accession_number)
                             st.rerun()

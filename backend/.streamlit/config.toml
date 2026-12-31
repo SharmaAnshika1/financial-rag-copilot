@@ -1,6 +1,8 @@
 [theme]
 font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
 codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+metricValueFontSize = "1.75rem"
+metricValueFontWeight = 700
 baseRadius = "8px"
 buttonRadius = "8px"
 paddingTop = "1.25rem"

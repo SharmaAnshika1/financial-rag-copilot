@@ -265,14 +265,14 @@ def format_percent(val: float | None) -> str:
 
 
 def format_yoy_change(curr: float | None, prev: float | None) -> str | None:
-    """Return '+15.1% on last year', or 'from -$4.75B last year' when prior period was negative."""
+    """Return '+15.1% YoY', or 'vs -$4.75B' when prior period was negative."""
     if curr is None or prev is None or prev == 0:
         return None
     if prev < 0 or curr < 0:
-        return f"from {format_currency(prev)} last year"
+        return f"vs {format_currency(prev)}"
     pct = ((curr - prev) / abs(prev)) * 100
     sign = "+" if pct >= 0 else ""
-    return f"{sign}{pct:.1f}% on last year"
+    return f"{sign}{pct:.1f}% YoY"
 
 
 def format_margin_delta(curr: float | None, prev: float | None) -> str | None:
