@@ -225,6 +225,11 @@ def index_company_filing(
     fy = f10k.get("fiscal_year") or 0
     report_date = f10k.get("report_date") or ""
 
+    # Re-check right before mutating in case a concurrent click/sample-load already added this filing
+    for existing in index.filings:
+        if existing.cik == profile.cik and existing.accession_number == accession:
+            return existing, False
+
     for i, ((sec_name, content), vec) in enumerate(zip(raw_chunks, vectors)):
         compact_vec = [round(float(x), 4) for x in vec.tolist()]
         index.chunks.append(

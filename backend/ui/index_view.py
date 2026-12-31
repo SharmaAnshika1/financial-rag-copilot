@@ -193,7 +193,7 @@ def render_index_view() -> None:
             else:
                 st.caption(":material/warning: Not downloaded yet — refreshing the page will clear this index.")
 
-            for f in list(personal_index.filings):
+            for row_idx, f in enumerate(list(personal_index.filings)):
                 with st.container(border=True):
                     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
                         with st.container():
@@ -205,7 +205,7 @@ def render_index_view() -> None:
                             )
                         if st.button(
                             "Remove",
-                            key=f"remove_{f.cik}_{f.accession_number}",
+                            key=f"remove_{row_idx}_{f.cik}_{f.accession_number}",
                             icon=":material/close:",
                         ):
                             personal_index.remove_filing(f.cik, f.accession_number)
