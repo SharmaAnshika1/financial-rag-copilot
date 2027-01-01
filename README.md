@@ -1,5 +1,7 @@
 # Filings Copilot — Verifiable SEC Financial Research Agent
 
+**Live Demo:** https://fin-research.streamlit.app/
+
 Ask plain-English questions about **any US public company's SEC 10-K and 10-Q filings** and get verifiable answers with inline citations, direct `sec.gov` links, and number-checked interactive charts. **No sign-in, no shared database, and zero setup friction:** company search and live SEC XBRL financial panels work immediately without an API key, and each browser session maintains its own private, portable filing index.
 
 > **Core architectural principle:** *Numbers come from structured SEC XBRL data (`companyfacts`); explanations come from official filing text (Hybrid RAG).* An LLM should never read a revenue figure out of a paragraph when the SEC publishes it as structured data — and every chart number is verified against tool outputs before rendering.
